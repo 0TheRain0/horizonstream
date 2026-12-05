@@ -15,6 +15,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.annotation.Keep
 import androidx.activity.ComponentActivity
@@ -75,9 +77,9 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
             },
             "Sign in to PlayStation Network on your computer" to listOf("Use a computer with Google Chrome.", "Search Google for “Horizon Stream Chrome extension” and install it.", "Open the extension and sign in to PlayStation Network. When it finishes, it shows a QR code.", "Leave that QR code open: we’ll scan it in the next step."),
             "Scan the one-time QR code" to listOf("In the Chrome extension, complete the PlayStation Network sign-in.", "Keep its newly generated QR code open on the computer for Quest to scan.", "The QR code is sensitive, expires quickly, and is never shared."),
-            "PlayStation Network connected" to listOf("Your sign-in is complete and ready to use.", "On your PS5, open Settings → System → Remote Play.", "Choose Link Device. If Remote Play is off, turn it on first.", "When the eight-digit code appears, leave it visible and press any button on your Quest controller to scan it."),
+            "PlayStation Network connected" to listOf("Your sign-in is complete and ready to use.", "On your PS5, open Settings → System → Remote Play.", "Choose Link Device. If Remote Play is off, turn it on first.", "When the eight-digit code appears, leave it visible and {press} to scan it."),
             "Scan the Link Device code" to listOf("Keep the eight-digit code on your PS5 screen.", "We’ll read it from the camera and use it to securely pair this headset."),
-            "Link Device code captured" to listOf("The eight-digit code was read successfully.", "Press any button on your Quest controller to connect to your PlayStation."),
+            "Link Device code captured" to listOf("The eight-digit code was read successfully.", "{Press} to connect to your PlayStation."),
             "Pairing your PlayStation" to listOf("Keep the PS5 on and leave the Link Device screen open.", "We’re saving the secure Remote Play keys now. This can take a few seconds."),
             "Controllers ready" to listOf(
                 "A / B  →  Cross / Circle",
@@ -110,6 +112,8 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
     private var onboardingVrStarted = false
     private var onboardingVrStopped = false
     private var previousButtons = 0
+    private var inputKind = INPUT_UNKNOWN
+    private var lastAdvanceUptimeMs = 0L
     private var scanning = false
     private var scanStatus = ""
     @Volatile private var cameraFrame: ByteArray? = null
@@ -194,7 +198,86 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
     @Keep private fun onNativeControllerState(lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float, lg: Float, rg: Float, buttons: Int) {
         val pressed = buttons and previousButtons.inv(); previousButtons = buttons
         if (pressed == 0) return
+        runOnUiThread { setInputKind(INPUT_TOUCH); advance() }
+    }
+
+    /** Hand tracking: a thumb-to-index pinch counts as "press any button". */
+    @Keep private fun onNativeHandPinch(down: Boolean) {
+        if (!down) return
+        runOnUiThread { setInputKind(INPUT_HANDS); advance() }
+    }
+
+    /** 0 = nothing tracked, 1 = Quest Touch controllers, 2 = tracked hands. */
+    @Keep private fun onNativeInputProfile(kind: Int) {
         runOnUiThread {
+            when (kind) {
+                1 -> setInputKind(INPUT_TOUCH)
+                2 -> if (inputKind != INPUT_GAMEPAD) setInputKind(INPUT_HANDS)
+            }
+        }
+    }
+
+    /**
+     * Bluetooth gamepads (DualSense, DualShock 4, others) arrive as Android key
+     * events, not OpenXR actions. Without this a gamepad-only player, such as a
+     * Meta VR Glasses owner with no Touch controllers, could never get past the
+     * first onboarding page.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val fromGamepad = KeyEvent.isGamepadButton(event.keyCode) ||
+            event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        if (!fromGamepad) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            setInputKind(INPUT_GAMEPAD)
+            advance()
+        }
+        return true
+    }
+
+    private fun setInputKind(kind: Int) {
+        if (kind == inputKind) return
+        inputKind = kind
+        if (onboardingVrStarted && !onboardingVrStopped) draw()
+    }
+
+    private fun pressPrompt(): String = when (inputKind) {
+        INPUT_TOUCH -> "press any button on your Quest controller"
+        INPUT_HANDS -> "pinch your thumb and index finger together"
+        INPUT_GAMEPAD -> "press any button on your controller"
+        else -> "pinch your fingers or press any button"
+    }
+
+    private fun fillPrompt(text: String): String {
+        if (!text.contains("{")) return text
+        val prompt = pressPrompt()
+        return text.replace("{Press}", prompt.replaceFirstChar { it.uppercase() })
+            .replace("{press}", prompt)
+    }
+
+    private fun controllerGuideLines(): List<String> = when (inputKind) {
+        INPUT_TOUCH -> pages[CONTROLLER_PAGE].second
+        INPUT_GAMEPAD -> listOf(
+            "Your controller works just like it does on your PS5.",
+            "Hold Options for about a second to open stream controls: screen size, environment, and exit.",
+            "A quick tap of Options still sends Options to your game.",
+            "{Press} when you’re ready to connect."
+        )
+        else -> listOf(
+            "To play, you’ll need a PlayStation controller.",
+            "Pair a DualSense or DualShock 4 in Quest Settings → Devices → Bluetooth. It works just like it does on your PS5.",
+            "With a controller, hold Options for about a second to open stream controls.",
+            "With your hands, turn your left palm toward you and pinch to open stream controls. Point at an option and pinch to choose it.",
+            "{Press} when you’re ready to connect."
+        )
+    }
+
+    private fun advance() {
+        // A pinch and a button can land together; never skip a page by accident.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastAdvanceUptimeMs < ADVANCE_DEBOUNCE_MS) return
+        lastAdvanceUptimeMs = now
+        run {
             when {
                 page == PAIRING_PAGE && pairingFailed -> retryLinkScan()
                 page == PAIRING_PAGE || page == STREAM_SUCCESS_PAGE || scanning -> Unit
@@ -419,7 +502,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
                             stopCameraAnalysis()
                             runOnUiThread {
                                 showPage(LINK_CONFIRMED_PAGE)
-                                scanStatus = "Code $code found. Press a button on your Quest controller to connect."
+                                scanStatus = "Code $code found. {Press} to connect."
                                 draw()
                             }
                         }
@@ -456,7 +539,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
         if (encodedAccount.isNullOrBlank() || address.isBlank() || pin == null) {
             pairingFailed = true
             scanning = false
-            scanStatus = "Pairing needs a fresh account sign-in and Link Device code. Press a button to scan again."
+            scanStatus = "Pairing needs a fresh account sign-in and Link Device code. {Press} to scan again."
             page = PAIRING_PAGE
             nativeSetOnboardingHeadLocked(false)
             draw()
@@ -466,7 +549,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
         if (accountBytes == null || accountBytes.size != RegistInfo.ACCOUNT_ID_SIZE) {
             pairingFailed = true
             scanning = false
-            scanStatus = "The PlayStation account sign-in was incomplete. Press a button to start again."
+            scanStatus = "The PlayStation account sign-in was incomplete. {Press} to start again."
             page = PAIRING_PAGE
             nativeSetOnboardingHeadLocked(false)
             draw()
@@ -511,7 +594,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
                 scanning = false
                 pairingFailed = false
                 showPage(CONTROLLER_PAGE)
-                scanStatus = "Pairing complete. Review your controller options, then press a button to connect."
+                scanStatus = "Pairing complete. Review your controller options, then {press} to connect."
                 draw()
             }
             RegistExecuteViewModel.State.FAILED,
@@ -527,7 +610,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
         pairingFailed = true
         page = PAIRING_PAGE
         nativeSetOnboardingHeadLocked(false)
-        scanStatus = "$message Press a button to scan a fresh code."
+        scanStatus = "$message {Press} to scan a fresh code."
         draw()
     }
 
@@ -639,17 +722,18 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
             p.color = Color.rgb(56,189,248); p.style=Paint.Style.STROKE; p.strokeWidth=7f
             c.drawRoundRect(card,32f,32f,p)
             p.style=Paint.Style.FILL; p.textSize=27f
-            drawWrappedText(c, scanStatus.ifBlank { "Press a controller button to start scanning" }, contentX, panel.bottom - 94f, textWidth, 30f, p)
+            drawWrappedText(c, fillPrompt(scanStatus.ifBlank { "{Press} to start scanning" }), contentX, panel.bottom - 94f, textWidth, 30f, p)
         } else {
             val controllerGuide = page == CONTROLLER_PAGE
             if (controllerGuide) {
                 p.textSize = 21f
             }
             var bodyY = maxOf(panel.top + 174f, titleBottom + if (controllerGuide) 18f else 28f)
-            pages[page].second.forEach { line ->
+            val bodyLines = if (controllerGuide) controllerGuideLines() else pages[page].second
+            bodyLines.forEach { line ->
                 bodyY = drawWrappedText(
                     c,
-                    line,
+                    fillPrompt(line),
                     contentX,
                     bodyY,
                     textWidth,
@@ -660,21 +744,21 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
             if (page == PAIRING_PAGE || page == STREAM_SUCCESS_PAGE) {
                 p.color = if (page == STREAM_SUCCESS_PAGE) Color.rgb(74, 222, 128) else Color.rgb(125, 211, 252)
                 p.textSize = 29f
-                drawWrappedText(c, scanStatus, contentX, panel.bottom - 112f, textWidth, 34f, p)
+                drawWrappedText(c, fillPrompt(scanStatus), contentX, panel.bottom - 112f, textWidth, 34f, p)
             }
         }
         p.color = Color.rgb(125,211,252); p.textSize=26f
         val footer = when {
-            page == PAIRING_PAGE && pairingFailed -> "Press a controller button to scan a fresh code"
+            page == PAIRING_PAGE && pairingFailed -> "{Press} to scan a fresh code"
             page == PAIRING_PAGE -> "Pairing in progress…"
             page == STREAM_SUCCESS_PAGE -> "Connected"
             scanning && page == QR_PAGE -> "Keep the QR code inside the blue frame"
             scanning && page == LINK_PAGE -> "Keep the Link Device code inside the blue frame"
-            page == LINK_CONFIRMED_PAGE -> "Press any button on your Quest controller to connect"
-            page == LINK_PAGE && linkDeviceCode != null -> "Press a controller button to pair"
-            else -> "Press any controller button to continue"
+            page == LINK_CONFIRMED_PAGE -> "{Press} to connect"
+            page == LINK_PAGE && linkDeviceCode != null -> "{Press} to pair"
+            else -> "{Press} to continue"
         }
-        c.drawText(footer, contentX, panel.bottom - 26f, p)
+        c.drawText(fillPrompt(footer), contentX, panel.bottom - 26f, p)
         overlayBitmap.getPixels(overlayPixels, 0, w, 0, 0, w, h)
         var source = 0
         var target = 0
@@ -694,6 +778,8 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
         private const val READY_PAGE=0; private const val QR_PAGE=2; private const val ACCOUNT_CONFIRMED_PAGE=3; private const val LINK_PAGE=4
         private const val LINK_CONFIRMED_PAGE=5; private const val PAIRING_PAGE=6; private const val CONTROLLER_PAGE=7; private const val STREAM_SUCCESS_PAGE=8; private const val CAMERA_REQUEST=411
         private const val SUCCESS_SCREEN_DELAY_MS=1400L
+        private const val ADVANCE_DEBOUNCE_MS=400L
+        private const val INPUT_UNKNOWN=0; private const val INPUT_TOUCH=1; private const val INPUT_HANDS=2; private const val INPUT_GAMEPAD=3
         private const val STREAM_HANDOFF_DELAY_MS=350L
         private const val OVERLAY_WIDTH=1280; private const val OVERLAY_HEIGHT=720
         private const val PREVIEW_SIZE=256; private const val PREVIEW_ZOOM=2

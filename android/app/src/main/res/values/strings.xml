@@ -4,6 +4,8 @@
     <string name="title_settings">Settings</string>
     <string name="alert_message_standby_wakeup">The Console is currently in standby mode. Do you want to send a Wakeup packet instead of trying to connect immediately?</string>
     <string name="alert_message_session_quit">Session has quit: %s</string>
+    <string name="alert_message_no_video">Your PlayStation answered but didn’t start sending video. It may still be holding an earlier Remote Play session.\n\nRestart the PS5 (hold the power button and choose Restart, not Rest Mode), make sure no other Remote Play app or PS Portal is connected, then reconnect.</string>
+    <string name="stream_connecting_status">Connecting to your PlayStation…</string>
     <string name="alert_message_session_create_error">Failed to create Session: %s</string>
     <string name="alert_message_login_pin_request">Login PIN:</string>
     <string name="alert_message_login_pin_request_incorrect">Entered PIN was incorrect!\nLogin PIN:</string>
@@ -131,6 +133,7 @@
     <string name="stream_settings_depth">AI depth strength: %1$s</string>
     <string name="stream_settings_depth_method">Depth warp: %1$s</string>
     <string name="quest_menu_exit_hint">Long-press Menu / Options for immersive stream controls</string>
+    <string name="quest_hands_menu_hint">Turn your left palm toward you and pinch for stream controls</string>
 
     <string name="alert_message_delete_registered_host">Are you sure you want to delete the registered console %s with ID %s?</string>
     <string name="alert_message_delete_manual_host">Are you sure you want to delete the console entry for %s?</string>

@@ -90,6 +90,7 @@ private class ChiakiNative
 		@JvmStatic external fun sessionStart(ptr: Long): Int
 		@JvmStatic external fun sessionStop(ptr: Long): Int
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
+		@JvmStatic external fun sessionHasRenderedVideo(ptr: Long): Boolean
 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
@@ -348,6 +349,11 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 	fun stop(): ErrorCode = nativeHandle.withPointer {
 		ErrorCode(ChiakiNative.sessionStop(it))
 	} ?: ErrorCode(0)
+
+	/** True once the decoder has put the first video frame on screen. */
+	fun hasRenderedVideo(): Boolean = nativeHandle.withPointer {
+		ChiakiNative.sessionHasRenderedVideo(it)
+	} ?: false
 
 	fun dispose()
 	{

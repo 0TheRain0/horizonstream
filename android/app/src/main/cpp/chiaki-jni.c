@@ -397,6 +397,13 @@ JNIEXPORT jint JNICALL JNI_FCN(sessionStop)(JNIEnv *env, jobject obj, jlong ptr)
 	return chiaki_session_stop(&session->session);
 }
 
+JNIEXPORT jboolean JNICALL JNI_FCN(sessionHasRenderedVideo)(JNIEnv *env, jobject obj, jlong ptr)
+{
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	// Written by the decoder output thread once the first frame reaches the Surface.
+	return __atomic_load_n(&session->video_decoder.rendered_first_output, __ATOMIC_ACQUIRE) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL JNI_FCN(sessionJoin)(JNIEnv *env, jobject obj, jlong ptr)
 {
 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;

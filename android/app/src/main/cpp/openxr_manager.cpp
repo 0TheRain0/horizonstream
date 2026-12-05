@@ -59,6 +59,8 @@ static PFN_xrSyncActions g_pfnSyncActions = NULL;
 static PFN_xrGetActionStateBoolean g_pfnGetActionStateBoolean = NULL;
 static PFN_xrGetActionStateFloat g_pfnGetActionStateFloat = NULL;
 static PFN_xrGetActionStateVector2f g_pfnGetActionStateVector2f = NULL;
+static PFN_xrGetCurrentInteractionProfile g_pfnGetCurrentInteractionProfile = NULL;
+static PFN_xrPathToString g_pfnPathToString = NULL;
 
 static void* g_loaderHandle = NULL;
 static XrInstance g_xrInstance = XR_NULL_HANDLE;
@@ -102,6 +104,9 @@ static jobject g_activityObject = NULL;
 static jmethodID g_controllerStateMethod = NULL;
 static jmethodID g_controllerUnavailableMethod = NULL;
 static jmethodID g_controllerPointerMethod = NULL;
+// Optional Java callbacks for controller-free input. Either activity may omit them.
+static jmethodID g_handPinchMethod = NULL;
+static jmethodID g_inputProfileMethod = NULL;
 static jobject g_surfaceTextureObject = NULL;
 static jmethodID g_updateTexImageMethod = NULL;
 static jmethodID g_getTransformMatrixMethod = NULL;
@@ -120,6 +125,13 @@ static XrAction g_xAction = XR_NULL_HANDLE;
 static XrAction g_yAction = XR_NULL_HANDLE;
 static XrAction g_menuAction = XR_NULL_HANDLE;
 static XrAction g_aimPoseAction = XR_NULL_HANDLE;
+// Hand pinch (khr/simple_controller select). Kept separate from the trigger
+// action so a pinch never reaches the PlayStation as R2/L2.
+static XrAction g_pinchAction = XR_NULL_HANDLE;
+// Which input the runtime is using for the hands: 0 none, 1 Touch, 2 hands.
+static std::atomic<bool> g_inputProfileCheckRequested(true);
+static int g_lastInputProfileKind = -1;
+static bool g_handPinchDown = false;
 static XrPath g_leftHandPath = XR_NULL_PATH;
 static XrPath g_rightHandPath = XR_NULL_PATH;
 static XrSpace g_leftAimSpace = XR_NULL_HANDLE;
@@ -272,7 +284,8 @@ static bool initControllerActions() {
         createAction(&g_xAction, XR_ACTION_TYPE_BOOLEAN_INPUT, "x_button", "Square", hands, 2) &&
         createAction(&g_yAction, XR_ACTION_TYPE_BOOLEAN_INPUT, "y_button", "Triangle", hands, 2) &&
         createAction(&g_menuAction, XR_ACTION_TYPE_BOOLEAN_INPUT, "menu_button", "Options", hands, 2) &&
-        createAction(&g_aimPoseAction, XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Pointer Aim", hands, 2);
+        createAction(&g_aimPoseAction, XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Pointer Aim", hands, 2) &&
+        createAction(&g_pinchAction, XR_ACTION_TYPE_FLOAT_INPUT, "hand_pinch", "Hand Pinch", hands, 2);
     if (!created)
         return false;
 
@@ -363,6 +376,29 @@ static bool initControllerActions() {
         g_xrInstance, &touchPlus);
     LOGI("Touch Plus binding suggestion result: %d.", touchPlusResult);
 
+    // Hand tracking. Horizon OS exposes tracked hands through the generic
+    // simple controller profile: select is an index pinch, aim is the hand
+    // ray, and the left palm-up pinch is the app Menu gesture (the right one
+    // is reserved for the system). Meta VR Glasses ship without controllers,
+    // so this is the only input most of their owners have outside a gamepad.
+    XrInteractionProfileSuggestedBinding simpleHands = {
+        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING
+    };
+    simpleHands.interactionProfile = xrPath(
+        "/interaction_profiles/khr/simple_controller");
+    XrActionSuggestedBinding simpleHandBindings[] = {
+        { g_pinchAction, xrPath("/user/hand/left/input/select/click") },
+        { g_pinchAction, xrPath("/user/hand/right/input/select/click") },
+        { g_aimPoseAction, xrPath("/user/hand/left/input/aim/pose") },
+        { g_aimPoseAction, xrPath("/user/hand/right/input/aim/pose") },
+        { g_menuAction, xrPath("/user/hand/left/input/menu/click") },
+    };
+    simpleHands.countSuggestedBindings = sizeof(simpleHandBindings) / sizeof(simpleHandBindings[0]);
+    simpleHands.suggestedBindings = simpleHandBindings;
+    XrResult simpleHandsResult = g_pfnSuggestInteractionProfileBindings(
+        g_xrInstance, &simpleHands);
+    LOGI("Hand (simple controller) binding suggestion result: %d.", simpleHandsResult);
+
     XrSessionActionSetsAttachInfo attachInfo = {
         XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO
     };
@@ -393,6 +429,9 @@ static bool initControllerActions() {
     g_controllerSampleCount = 0;
     g_controllerSyncFailureCount = 0;
     g_controllerInputActive = false;
+    g_inputProfileCheckRequested.store(true);
+    g_lastInputProfileKind = -1;
+    g_handPinchDown = false;
     LOGI("Quest Touch controller actions initialized.");
     return true;
 }
@@ -606,6 +645,62 @@ static bool locatePointer(
         *normalizedY >= 0.0f && *normalizedY <= 1.0f;
 }
 
+// 0 = nothing tracked, 1 = Touch controllers, 2 = tracked hands.
+static int queryInputProfileKind() {
+    if (!g_pfnGetCurrentInteractionProfile || !g_pfnPathToString)
+        return -1;
+    int kind = 0;
+    const XrPath handPaths[] = { g_rightHandPath, g_leftHandPath };
+    for (XrPath hand : handPaths) {
+        XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
+        if (XR_FAILED(g_pfnGetCurrentInteractionProfile(g_xrSession, hand, &state)) ||
+            state.interactionProfile == XR_NULL_PATH)
+            continue;
+        char name[XR_MAX_PATH_LENGTH] = {};
+        uint32_t length = 0;
+        if (XR_FAILED(g_pfnPathToString(g_xrInstance, state.interactionProfile,
+                                        sizeof(name), &length, name)))
+            continue;
+        if (strstr(name, "touch_controller") != NULL)
+            return 1;
+        if (strstr(name, "simple_controller") != NULL ||
+            strstr(name, "hand_interaction") != NULL)
+            kind = 2;
+    }
+    return kind;
+}
+
+static void updateHandInput(JNIEnv* env, float leftPinch, float rightPinch) {
+    if (g_inputProfileCheckRequested.exchange(false)) {
+        const int kind = queryInputProfileKind();
+        if (kind >= 0 && kind != g_lastInputProfileKind) {
+            g_lastInputProfileKind = kind;
+            LOGI("Active Quest input profile kind: %d.", kind);
+            if (g_inputProfileMethod && g_activityObject) {
+                env->CallVoidMethod(g_activityObject, g_inputProfileMethod, (jint)kind);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    LOGE("Input profile callback raised a Java exception.");
+                }
+            }
+        }
+    }
+    // Hysteresis keeps a wobbly pinch from producing repeated clicks.
+    const float pinch = std::fmax(leftPinch, rightPinch);
+    const bool down = g_handPinchDown ? pinch >= 0.35f : pinch >= 0.62f;
+    if (down == g_handPinchDown)
+        return;
+    g_handPinchDown = down;
+    if (!g_handPinchMethod || !g_activityObject)
+        return;
+    env->CallVoidMethod(g_activityObject, g_handPinchMethod,
+                        (jboolean)(down ? JNI_TRUE : JNI_FALSE));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("Hand pinch callback raised a Java exception.");
+    }
+}
+
 static void updateControllerPointer(
         JNIEnv* env,
         XrTime displayTime,
@@ -717,6 +812,8 @@ static void updateControllerState(JNIEnv* env, XrTime displayTime) {
 
     const float leftTrigger = getFloatAction(g_triggerAction, g_leftHandPath);
     const float rightTrigger = getFloatAction(g_triggerAction, g_rightHandPath);
+    const float leftPinch = getFloatAction(g_pinchAction, g_leftHandPath);
+    const float rightPinch = getFloatAction(g_pinchAction, g_rightHandPath);
     env->CallVoidMethod(
         g_activityObject,
         g_controllerStateMethod,
@@ -733,7 +830,12 @@ static void updateControllerState(JNIEnv* env, XrTime displayTime) {
         env->ExceptionClear();
         LOGE("Quest controller callback raised a Java exception.");
     }
-    updateControllerPointer(env, displayTime, leftTrigger, rightTrigger);
+    updateHandInput(env, leftPinch, rightPinch);
+    // A pinch clicks the pointer the same way a trigger pull does. It is
+    // never forwarded to the game.
+    updateControllerPointer(env, displayTime,
+                            std::fmax(leftTrigger, leftPinch),
+                            std::fmax(rightTrigger, rightPinch));
 }
 
 static bool initOpenXRLoader() {
@@ -1861,6 +1963,9 @@ static void* openxrRenderLoopThread(void* arg) {
                                        g_sessionState == XR_SESSION_STATE_LOSS_PENDING) {
                                 g_xrSessionRunning = false;
                             }
+                        } else if (eventData.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+                            // Controllers were picked up or put down.
+                            g_inputProfileCheckRequested.store(true);
                         } else if (eventData.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
                             XrEventDataReferenceSpaceChangePending* spaceChanged =
                                 (XrEventDataReferenceSpaceChangePending*)&eventData;
@@ -2183,6 +2288,16 @@ JNIEXPORT jobject JNICALL Java_com_cmsoft_horizonstream_stream_VRStreamActivity_
         env->ExceptionClear();
         g_controllerPointerMethod = NULL;
     }
+    g_handPinchMethod = env->GetMethodID(activityClass, "onNativeHandPinch", "(Z)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        g_handPinchMethod = NULL;
+    }
+    g_inputProfileMethod = env->GetMethodID(activityClass, "onNativeInputProfile", "(I)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        g_inputProfileMethod = NULL;
+    }
     // Bind the bridge up front even if the session initially starts flat;
     // users can enable AI 2D-to-3D from the in-world settings later.
     jclass localDepthBridge = env->FindClass(
@@ -2319,6 +2434,8 @@ JNIEXPORT jobject JNICALL Java_com_cmsoft_horizonstream_stream_VRStreamActivity_
     g_pfnGetInstanceProcAddr(g_xrInstance, "xrGetActionStateBoolean", (PFN_xrVoidFunction*)&g_pfnGetActionStateBoolean);
     g_pfnGetInstanceProcAddr(g_xrInstance, "xrGetActionStateFloat", (PFN_xrVoidFunction*)&g_pfnGetActionStateFloat);
     g_pfnGetInstanceProcAddr(g_xrInstance, "xrGetActionStateVector2f", (PFN_xrVoidFunction*)&g_pfnGetActionStateVector2f);
+    g_pfnGetInstanceProcAddr(g_xrInstance, "xrGetCurrentInteractionProfile", (PFN_xrVoidFunction*)&g_pfnGetCurrentInteractionProfile);
+    g_pfnGetInstanceProcAddr(g_xrInstance, "xrPathToString", (PFN_xrVoidFunction*)&g_pfnPathToString);
 
     PFN_xrCreateSwapchainAndroidSurfaceKHR pfnCreateSwapchainAndroidSurfaceKHR = NULL;
     g_pfnGetInstanceProcAddr(g_xrInstance, "xrCreateSwapchainAndroidSurfaceKHR", (PFN_xrVoidFunction*)&pfnCreateSwapchainAndroidSurfaceKHR);
@@ -2696,6 +2813,8 @@ JNIEXPORT void JNICALL Java_com_cmsoft_horizonstream_stream_VRStreamActivity_nat
     g_controllerStateMethod = NULL;
     g_controllerUnavailableMethod = NULL;
     g_controllerPointerMethod = NULL;
+    g_handPinchMethod = NULL;
+    g_inputProfileMethod = NULL;
     if (g_depthBridgeClass) {
         env->DeleteGlobalRef(g_depthBridgeClass);
         g_depthBridgeClass = NULL;

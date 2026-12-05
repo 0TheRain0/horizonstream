@@ -9,6 +9,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.cmsoft.horizonstream.common.LogManager
 import com.cmsoft.horizonstream.lib.*
+import java.util.concurrent.Executors
 
 sealed class StreamState
 object StreamStateIdle: StreamState()
@@ -47,11 +48,24 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		// cannot discover a session that is being freed.
 		session = null
 		activeSession?.eventCallback = null
-		activeSession?.stop()
-		activeSession?.dispose()
+		// Joining waits for the session thread, which can sit in Takion/Senkusha
+		// timeouts for tens of seconds when the PS5 isn't answering. Doing that
+		// on the main thread made Android kill the app on exit (destroy timeout)
+		// before the session could disconnect, leaving the PS5 holding a stale
+		// Remote Play session. Finish it in the background instead.
+		if(activeSession != null)
+			teardownExecutor.execute {
+				// stop() can also block on the session's state mutex while the PS5
+				// is unresponsive, so it runs off the main thread too.
+				try { activeSession.stop(); activeSession.dispose() }
+				catch(e: Throwable) { Log.e("StreamSession", "Session teardown failed", e) }
+			}
 		_state.value = StreamStateIdle
 		//surfaceTexture?.release()
 	}
+
+	/** True once the current session has shown its first video frame. */
+	fun hasRenderedVideo(): Boolean = session?.hasRenderedVideo() ?: false
 
 	fun pause()
 	{
@@ -163,5 +177,13 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	fun setLoginPin(pin: String)
 	{
 		session?.setLoginPin(pin)
+	}
+
+	companion object
+	{
+		// One thread, so old sessions finish disconnecting in order.
+		private val teardownExecutor = Executors.newSingleThreadExecutor { runnable ->
+			Thread(runnable, "chiaki-session-teardown").apply { isDaemon = true }
+		}
 	}
 }

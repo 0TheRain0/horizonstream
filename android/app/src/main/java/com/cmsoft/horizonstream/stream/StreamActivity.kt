@@ -47,6 +47,10 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 	{
 		const val EXTRA_CONNECT_INFO = "connect_info"
 		private const val HIDE_UI_TIMEOUT_MS = 2000L
+		// A healthy connection shows video within a few seconds. Without this the
+		// player stares at a black screen until Chiaki gives up (~45 s).
+		private const val NO_VIDEO_TIMEOUT_MS = 20_000L
+		private const val VIDEO_WATCHDOG_POLL_MS = 500L
 	}
 
 	protected lateinit var viewModel: StreamViewModel
@@ -173,6 +177,76 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 		hideSystemUI()
 		prepareStreamOnResume()
 		viewModel.session.resume()
+		startVideoWatchdog()
+	}
+
+	private val videoWatchdogHandler = Handler(Looper.getMainLooper())
+	private var videoWatchdogStartMs = 0L
+	protected var waitingForVideo = false
+		private set
+	private val videoWatchdog = object: Runnable
+	{
+		override fun run()
+		{
+			when(viewModel.session.state.value)
+			{
+				is StreamStateQuit, is StreamStateCreateError, StreamStateIdle ->
+				{
+					// The session already ended and shows its own error.
+					stopVideoWatchdog()
+					return
+				}
+				is StreamStateLoginPinRequest ->
+					// Don't count the time spent typing a PIN.
+					videoWatchdogStartMs = SystemClock.uptimeMillis()
+				else -> Unit
+			}
+			if(viewModel.session.hasRenderedVideo())
+			{
+				stopVideoWatchdog()
+				return
+			}
+			if(SystemClock.uptimeMillis() - videoWatchdogStartMs >= NO_VIDEO_TIMEOUT_MS)
+			{
+				stopVideoWatchdog()
+				onNoVideoTimeout()
+				return
+			}
+			videoWatchdogHandler.postDelayed(this, VIDEO_WATCHDOG_POLL_MS)
+		}
+	}
+
+	private fun startVideoWatchdog()
+	{
+		videoWatchdogHandler.removeCallbacks(videoWatchdog)
+		videoWatchdogStartMs = SystemClock.uptimeMillis()
+		setWaitingForVideo(true)
+		videoWatchdogHandler.postDelayed(videoWatchdog, VIDEO_WATCHDOG_POLL_MS)
+	}
+
+	private fun stopVideoWatchdog()
+	{
+		videoWatchdogHandler.removeCallbacks(videoWatchdog)
+		setWaitingForVideo(false)
+	}
+
+	private fun setWaitingForVideo(waiting: Boolean)
+	{
+		if(waitingForVideo == waiting)
+			return
+		waitingForVideo = waiting
+		binding.progressBar.visibility =
+			if(waiting || viewModel.session.state.value == StreamStateConnecting) View.VISIBLE else View.GONE
+		onStreamWaitingForVideo(waiting)
+	}
+
+	/** Lets the immersive activity show its own "Connecting…" status. */
+	protected open fun onStreamWaitingForVideo(waiting: Boolean) = Unit
+
+	private fun onNoVideoTimeout()
+	{
+		viewModel.session.shutdown()
+		showSessionErrorDialog(getString(R.string.alert_message_no_video))
 	}
 
 	/**
@@ -184,6 +258,7 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 	override fun onPause()
 	{
 		super.onPause()
+		stopVideoWatchdog()
 		if(pauseStreamWhenBackgrounded)
 			viewModel.session.pause()
 	}
@@ -198,6 +273,7 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 	{
 		viewModel.session.shutdown()
 		viewModel.session.resume()
+		startVideoWatchdog()
 	}
 
 	protected fun wakeConsoleAndFinish()
@@ -364,9 +440,40 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 				dialogContents = null
 		}
 
+	/** Shows the reconnect / wake / quit choice after a failed or dead stream. */
+	private fun showSessionErrorDialog(message: String)
+	{
+		dialog?.dismiss()
+		if(showImmersiveQuitError(message)) {
+			dialogContents = StreamQuitDialog
+			return
+		}
+		val dialog = MaterialAlertDialogBuilder(this)
+			.setMessage(message)
+			.setPositiveButton(R.string.action_reconnect) { _, _ ->
+				dialog = null
+				reconnectStream()
+			}
+			.setNeutralButton(R.string.action_wakeup) { _, _ ->
+				dialog = null
+				wakeConsoleAndFinish()
+			}
+			.setOnCancelListener {
+				dialog = null
+				finish()
+			}
+			.setNegativeButton(R.string.action_quit_session) { _, _ ->
+				dialog = null
+				finish()
+			}
+			.create()
+		dialogContents = StreamQuitDialog
+		dialog.show()
+	}
+
 	private fun stateChanged(state: StreamState)
 	{
-		binding.progressBar.visibility = if(state == StreamStateConnecting) View.VISIBLE else View.GONE
+		binding.progressBar.visibility = if(state == StreamStateConnecting || waitingForVideo) View.VISIBLE else View.GONE
 		if(state == StreamStateConnecting || state == StreamStateConnected)
 			dialogContents = null
 
@@ -384,31 +491,7 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 							R.string.alert_message_session_quit,
 							state.reason.toString()
 						) + (if(reasonStr != null) "\n$reasonStr" else "")
-						if(showImmersiveQuitError(message)) {
-							dialogContents = StreamQuitDialog
-							return
-						}
-						val dialog = MaterialAlertDialogBuilder(this)
-							.setMessage(message)
-							.setPositiveButton(R.string.action_reconnect) { _, _ ->
-								dialog = null
-								reconnectStream()
-							}
-							.setNeutralButton(R.string.action_wakeup) { _, _ ->
-								dialog = null
-								wakeConsoleAndFinish()
-							}
-							.setOnCancelListener {
-								dialog = null
-								finish()
-							}
-							.setNegativeButton(R.string.action_quit_session) { _, _ ->
-								dialog = null
-								finish()
-							}
-							.create()
-						dialogContents = StreamQuitDialog
-						dialog.show()
+						showSessionErrorDialog(message)
 					}
 					else
 						finish()

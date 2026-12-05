@@ -9,8 +9,88 @@
 #include <android/native_window_jni.h>
 
 #include <string.h>
+#include <stdlib.h>
+#include <sys/system_properties.h>
 
 #define INPUT_BUFFER_TIMEOUT_MS 10
+
+// Low-latency decoder configuration.
+//
+// Tiers are tried from most aggressive to plain, so a decoder that rejects a
+// key still starts:
+//   FULL     standard low-latency keys + Qualcomm vendor keys (Quest 3 = XR2 Gen 2)
+//   STANDARD only the standard Android low-latency keys (API 30+)
+//   BASIC    no latency keys at all (the original configuration)
+//
+// For A/B testing on a headset, the starting tier can be forced with
+//   adb shell setprop debug.horizonstream.lowlatency 0   (BASIC)
+//   adb shell setprop debug.horizonstream.lowlatency 1   (STANDARD)
+//   adb shell setprop debug.horizonstream.lowlatency 2   (FULL, default)
+// and reset with an empty value. It is read each time the decoder starts.
+typedef enum
+{
+	LOW_LATENCY_TIER_BASIC = 0,
+	LOW_LATENCY_TIER_STANDARD = 1,
+	LOW_LATENCY_TIER_FULL = 2
+} LowLatencyTier;
+
+#define LOW_LATENCY_PROP "debug.horizonstream.lowlatency"
+
+static const char *low_latency_tier_name(LowLatencyTier tier)
+{
+	switch(tier)
+	{
+		case LOW_LATENCY_TIER_FULL: return "full (standard + vendor)";
+		case LOW_LATENCY_TIER_STANDARD: return "standard";
+		default: return "basic (no low-latency keys)";
+	}
+}
+
+static LowLatencyTier low_latency_start_tier(void)
+{
+	char value[PROP_VALUE_MAX] = { 0 };
+	if(__system_property_get(LOW_LATENCY_PROP, value) > 0)
+	{
+		int v = atoi(value);
+		if(v <= 0)
+			return LOW_LATENCY_TIER_BASIC;
+		if(v == 1)
+			return LOW_LATENCY_TIER_STANDARD;
+	}
+	return LOW_LATENCY_TIER_FULL;
+}
+
+static bool codec_name_is_qualcomm(const char *name)
+{
+	if(!name)
+		return false;
+	// Codec2: c2.qti.*  OMX: OMX.qcom.*
+	return strstr(name, ".qti.") != NULL || strstr(name, ".qcom.") != NULL;
+}
+
+static void apply_low_latency_keys(AMediaFormat *format, LowLatencyTier tier, bool qualcomm)
+{
+	if(tier >= LOW_LATENCY_TIER_STANDARD)
+	{
+		// KEY_LOW_LATENCY (API 30): decoder outputs each frame as soon as it is
+		// decoded instead of holding a few frames back.
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
+		// KEY_PRIORITY 0 = realtime.
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_PRIORITY, 0);
+	}
+
+	if(tier >= LOW_LATENCY_TIER_FULL && qualcomm)
+	{
+		// Qualcomm extensions, honoured by the XR2 decoders. Remote Play
+		// streams have no B-frames, so decode order == display order and the
+		// decoder can skip its reorder delay.
+		AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
+		AMediaFormat_setInt32(format, "vendor.qti-ext-dec-picture-order.enable", 1);
+		// Run the decoder clocks as fast as possible instead of pacing to the
+		// frame rate. Only set on Qualcomm: other vendors reject it.
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_OPERATING_RATE, 32767);
+	}
+}
 
 static void *android_chiaki_video_decoder_output_thread_func(void *user);
 
@@ -97,32 +177,80 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
 	CHIAKI_LOGI(decoder->log, "Initializing decoder with mime %s", mime);
 
-	decoder->codec = AMediaCodec_createDecoderByType(mime);
-	if(!decoder->codec)
+	media_status_t r = AMEDIA_ERROR_UNKNOWN;
+	for(LowLatencyTier tier = low_latency_start_tier(); ; tier--)
 	{
-		CHIAKI_LOGE(decoder->log, "Failed to create AMediaCodec for mime type %s", mime);
-		goto error_surface;
-	}
+		// A codec whose configure() or start() failed is in an undefined
+		// state, so every attempt gets a fresh instance.
+		decoder->codec = AMediaCodec_createDecoderByType(mime);
+		if(!decoder->codec)
+		{
+			CHIAKI_LOGE(decoder->log, "Failed to create AMediaCodec for mime type %s", mime);
+			goto error_surface;
+		}
 
-	AMediaFormat *format = AMediaFormat_new();
-	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+		char *codec_name = NULL;
+		bool qualcomm = false;
+		if(AMediaCodec_getName(decoder->codec, &codec_name) == AMEDIA_OK && codec_name)
+		{
+			qualcomm = codec_name_is_qualcomm(codec_name);
+		}
+		// Without vendor keys, FULL is the same as STANDARD: skip the retry.
+		if(tier == LOW_LATENCY_TIER_FULL && !qualcomm)
+			tier = LOW_LATENCY_TIER_STANDARD;
 
-	media_status_t r = AMediaCodec_configure(decoder->codec, format, decoder->window, NULL, 0);
-	if(r != AMEDIA_OK)
-	{
-		CHIAKI_LOGE(decoder->log, "AMediaCodec_configure() failed: %d", (int)r);
+		AMediaFormat *format = AMediaFormat_new();
+		AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+		apply_low_latency_keys(format, tier, qualcomm);
+
+		r = AMediaCodec_configure(decoder->codec, format, decoder->window, NULL, 0);
+		if(r == AMEDIA_OK)
+		{
+			r = AMediaCodec_start(decoder->codec);
+			if(r != AMEDIA_OK)
+				CHIAKI_LOGE(decoder->log, "AMediaCodec_start() failed with low-latency tier %s: %d",
+					low_latency_tier_name(tier), (int)r);
+		}
+		else
+		{
+			CHIAKI_LOGE(decoder->log, "AMediaCodec_configure() failed with low-latency tier %s: %d",
+				low_latency_tier_name(tier), (int)r);
+		}
 		AMediaFormat_delete(format);
-		goto error_codec;
-	}
 
-	r = AMediaCodec_start(decoder->codec);
-	AMediaFormat_delete(format);
-	if(r != AMEDIA_OK)
-	{
-		CHIAKI_LOGE(decoder->log, "AMediaCodec_start() failed: %d", (int)r);
-		goto error_codec;
+		if(r == AMEDIA_OK)
+		{
+			CHIAKI_LOGI(decoder->log, "Video decoder %s started, low-latency tier: %s",
+				codec_name ? codec_name : "(unknown)", low_latency_tier_name(tier));
+			if(tier >= LOW_LATENCY_TIER_STANDARD)
+			{
+				// Report what the decoder actually accepted. Absent keys mean
+				// it ignored them, which is harmless.
+				AMediaFormat *in_format = AMediaCodec_getInputFormat(decoder->codec);
+				if(in_format)
+				{
+					int32_t ll = -1;
+					AMediaFormat_getInt32(in_format, AMEDIAFORMAT_KEY_LOW_LATENCY, &ll);
+					CHIAKI_LOGI(decoder->log, "Video decoder input format: %s (low-latency=%d)",
+						AMediaFormat_toString(in_format), (int)ll);
+					AMediaFormat_delete(in_format);
+				}
+			}
+			if(codec_name)
+				AMediaCodec_releaseName(decoder->codec, codec_name);
+			break;
+		}
+
+		if(codec_name)
+			AMediaCodec_releaseName(decoder->codec, codec_name);
+		AMediaCodec_delete(decoder->codec);
+		decoder->codec = NULL;
+
+		if(tier == LOW_LATENCY_TIER_BASIC)
+			goto error_surface;
+		CHIAKI_LOGW(decoder->log, "Retrying video decoder with fewer low-latency options");
 	}
 
 	ChiakiErrorCode err = chiaki_thread_create(&decoder->output_thread, android_chiaki_video_decoder_output_thread_func, decoder);

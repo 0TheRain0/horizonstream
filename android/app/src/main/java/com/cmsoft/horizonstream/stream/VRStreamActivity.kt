@@ -128,6 +128,10 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
     private var externalNavigationStickLatched = false
     @Volatile private var externalInputNeedsNeutral = false
     @Volatile private var pointerNeedsRelease = true
+    // True while Horizon OS is tracking hands instead of Touch controllers.
+    @Volatile private var questHandsActive = false
+    @Volatile private var errorDialogPinchHeld = false
+    private var connectingStatusVisible = false
     private var externalMenuHeld = false
     private var externalMenuLongPressTriggered = false
     private var externalMenuAwaitingSecondTap = false
@@ -599,7 +603,7 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         immersiveExitHintVisible = false
     }
 
-    private fun showImmersiveExitHint() {
+    private fun showImmersiveExitHint(text: String? = null, durationMs: Long? = null) {
         runOnUiThread {
             if(isFinishing || isDestroyed ||
                 immersiveSettingsVisible ||
@@ -611,35 +615,82 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
             cancelImmersiveExitHint()
             immersiveExitHintVisible = true
 
+            // The hands hint is longer, so it stays up longer by default.
+            val hideAfterMs = durationMs ?: if(questHandsActive) 6000L else 3500L
+            val message = text ?: getString(if(questHandsActive) R.string.quest_hands_menu_hint
+                else R.string.quest_menu_exit_hint)
+
             val width = 960
             val height = 640
             val bitmap = Bitmap.createBitmap(
                 width, height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val toastBounds = RectF(92f, 438f, 868f, 554f)
+            val toastLeft = 92f
+            val toastRight = 868f
+            val toastBottom = 554f
+            val horizontalPadding = 32f
+            val verticalPadding = 28f
+            val maxTextWidth = (toastRight - toastLeft) - horizontalPadding * 2f
 
+            paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+            paint.textAlign = Paint.Align.CENTER
+            paint.textSize = 29f
+            var lines = wrapOverlayText(message, paint, maxTextWidth)
+            if(lines.size > 3) {
+                paint.textSize = 25f
+                lines = wrapOverlayText(message, paint, maxTextWidth)
+            }
+
+            // Grow the toast upward from a fixed bottom edge to fit the lines.
+            val lineHeight = paint.textSize * 1.25f
+            val toastHeight = lines.size * lineHeight + verticalPadding * 2f
+            val toastBounds = RectF(toastLeft, toastBottom - toastHeight, toastRight, toastBottom)
+
+            val textPaint = Paint(paint)
             paint.color = Color.argb(238, 10, 18, 32)
             canvas.drawRoundRect(toastBounds, 30f, 30f, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 3f
             paint.color = Color.rgb(56, 189, 248)
             canvas.drawRoundRect(toastBounds, 30f, 30f, paint)
-            paint.style = Paint.Style.FILL
-            paint.color = Color.WHITE
-            paint.textSize = 29f
-            paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
-            paint.textAlign = Paint.Align.CENTER
-            canvas.drawText(
-                getString(R.string.quest_menu_exit_hint),
-                width / 2f,
-                508f,
-                paint
-            )
+
+            textPaint.style = Paint.Style.FILL
+            textPaint.color = Color.WHITE
+            val metrics = textPaint.fontMetrics
+            // Center each glyph box within its line slot.
+            val baselineOffset = (lineHeight - (metrics.descent - metrics.ascent)) / 2f - metrics.ascent
+            lines.forEachIndexed { index, line ->
+                canvas.drawText(
+                    line,
+                    width / 2f,
+                    toastBounds.top + verticalPadding + index * lineHeight + baselineOffset,
+                    textPaint
+                )
+            }
 
             submitImmersiveOverlay(bitmap, width, height)
-            controllerHandler.postDelayed(hideImmersiveExitHint, 2500L)
+            controllerHandler.postDelayed(hideImmersiveExitHint, hideAfterMs)
         }
+    }
+
+    /** Greedy word wrap on spaces; a single word wider than [maxWidth] gets its own line. */
+    private fun wrapOverlayText(text: String, paint: Paint, maxWidth: Float): List<String> {
+        val lines = mutableListOf<String>()
+        for(paragraph in text.split('\n')) {
+            var current = ""
+            for(word in paragraph.split(' ').filter { it.isNotEmpty() }) {
+                val candidate = if(current.isEmpty()) word else "$current $word"
+                if(current.isEmpty() || paint.measureText(candidate) <= maxWidth) {
+                    current = candidate
+                } else {
+                    lines.add(current)
+                    current = word
+                }
+            }
+            lines.add(current)
+        }
+        return lines
     }
 
     private fun closeImmersivePinOverlay() {
@@ -1103,6 +1154,39 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         activateImmersiveSetting()
     }
 
+    /** 0 = nothing tracked, 1 = Quest Touch controllers, 2 = tracked hands. */
+    @Keep
+    @Suppress("unused")
+    private fun onNativeInputProfile(kind: Int) {
+        // 0 means nothing is tracked for a moment (controllers put down, hands
+        // not seen yet): keep the last known input until one appears.
+        if(kind == 0)
+            return
+        questHandsActive = kind == 2
+        Log.i(TAG, "Quest input is now ${if(questHandsActive) "hands" else "controllers"}.")
+        // Hands have no visible buttons, so tell the player how to reach the
+        // stream controls whenever they switch to hands.
+        // While connecting, the "Connecting…" status owns the toast; the hands
+        // hint follows once video appears (see onStreamWaitingForVideo).
+        if(questHandsActive && isVRInitialized && !waitingForVideo)
+            showImmersiveExitHint()
+    }
+
+    override fun onStreamWaitingForVideo(waiting: Boolean) {
+        runOnUiThread {
+            if(waiting) {
+                connectingStatusVisible = true
+                showImmersiveExitHint(getString(R.string.stream_connecting_status), 25_000L)
+            } else if(connectingStatusVisible) {
+                connectingStatusVisible = false
+                controllerHandler.removeCallbacks(hideImmersiveExitHint)
+                hideImmersiveExitHint.run()
+                if(questHandsActive && isVRInitialized)
+                    showImmersiveExitHint()
+            }
+        }
+    }
+
     @Keep
     @Suppress("unused")
     private fun onNativeControllerPointer(
@@ -1111,6 +1195,20 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         trigger: Float,
         active: Boolean
     ) {
+        // A pinch (or trigger pull) confirms the highlighted choice in an
+        // error dialog, so hand-tracking users are never stuck behind one.
+        if(immersiveErrorDialog != null) {
+            if(!errorDialogPinchHeld && trigger >= 0.62f) {
+                errorDialogPinchHeld = true
+            } else if(errorDialogPinchHeld && trigger < 0.35f) {
+                errorDialogPinchHeld = false
+                runOnUiThread {
+                    handleImmersiveErrorInput(0f, ControllerState.BUTTON_CROSS, false)
+                }
+            }
+        } else {
+            errorDialogPinchHeld = trigger >= 0.35f
+        }
         val wasPressed = immersivePointerPressed
         immersivePointerX = x
         immersivePointerY = y
@@ -1257,7 +1355,15 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
             questMenuHeld = false
             questMenuLongPressTriggered = false
             controllerHandler.removeCallbacks(questMenuLongPress)
-            if(shortPress && questMenuSecondTapInProgress) {
+            if(shortPress && questHandsActive) {
+                // Hands can't play the game, so the left-palm Menu gesture
+                // opens the stream controls straight away (exit, size, etc.).
+                questMenuSecondTapInProgress = false
+                questMenuAwaitingSecondTap = false
+                controllerHandler.removeCallbacks(dispatchQuestMenuSingleTap)
+                Log.i(TAG, "Hand Menu gesture recognized; opening immersive stream controls.")
+                runOnUiThread { openImmersiveControls() }
+            } else if(shortPress && questMenuSecondTapInProgress) {
                 questMenuSecondTapInProgress = false
                 sendDoubleTapPs = true
             } else if(shortPress) {
