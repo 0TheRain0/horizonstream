@@ -66,7 +66,7 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		if(!physicalInputNeedsNeutral && motionControllerState.r2State > 0U)
 			controllerState.r2State = motionControllerState.r2State
 
-		return (controllerState or touchControllerState or questControllerState).also {
+		return (controllerState or touchControllerState or touchpadControllerState or questControllerState).also {
 			// Keep synthetic gesture buttons asserted across OpenXR frames long
 			// enough for Chiaki's input sender and the console to observe them.
 			it.buttons = it.buttons or pulsedQuestButtons
@@ -80,7 +80,18 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	private var keyControllerDeviceId = -1
 	private var motionControllerDeviceId = -1
 	@Volatile private var pulsedQuestButtons = 0U
+	// The DualSense touchpad. Horizon OS merges it into the same InputDevice
+	// as the gamepad, as extra MOUSE | TOUCHPAD sources. Uncaptured it drives
+	// a system cursor and reports pad clicks as BUTTON_PRIMARY; with pointer
+	// capture it reports raw SOURCE_TOUCHPAD fingers (up to two).
+	private var touchpadControllerState = ControllerState()
+	private var touchpadDeviceId = -1
+	private val touchpadPointerTouchIds = mutableMapOf<Int, UByte>()
+	private var lastTouchpadCaptureRequestMs = 0L
+	/** Called when uncaptured touchpad input arrives, so the activity can capture it. */
+	var touchpadCaptureRequest: (() -> Unit)? = null
 	private val questButtonPulseHandler = Handler(Looper.getMainLooper())
+	private val mainHandler = Handler(Looper.getMainLooper())
 	private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
 
 	@Synchronized
@@ -213,6 +224,10 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			motionControllerDeviceId = -1
 			changed = true
 		}
+		if(touchpadDeviceId == deviceId) {
+			resetTouchpadState()
+			changed = true
+		}
 		if(changed)
 			controllerStateUpdated()
 	}
@@ -224,6 +239,7 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		questControllerState = ControllerState()
 		keyControllerDeviceId = -1
 		motionControllerDeviceId = -1
+		resetTouchpadState()
 		pulsedQuestButtons = 0U
 		questButtonPulseHandler.removeCallbacksAndMessages(null)
 		// A release must reach Chiaki even when an immersive menu is consuming
@@ -356,6 +372,112 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		if(deviceId >= 0 && keyControllerDeviceId != deviceId) {
 			keyControllerState = ControllerState()
 			keyControllerDeviceId = deviceId
+		}
+	}
+
+	private fun resetTouchpadState() {
+		touchpadControllerState = ControllerState()
+		touchpadDeviceId = -1
+		touchpadPointerTouchIds.clear()
+	}
+
+	/**
+	 * True for touchpad events from a gamepad such as a DualSense, but not
+	 * from a real mouse or from Quest Touch controllers, whose laser must keep
+	 * working on 2D panels.
+	 */
+	private fun isGamepadTouchpadEvent(event: MotionEvent): Boolean {
+		if(!event.isFromSource(InputDevice.SOURCE_TOUCHPAD) &&
+			!event.isFromSource(InputDevice.SOURCE_MOUSE))
+			return false
+		val device = event.device ?: return false
+		if(device.vendorId == 0x2833)
+			return false
+		val sources = device.sources
+		return sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
+			sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
+	}
+
+	/**
+	 * Forwards a gamepad touchpad to the PlayStation touchpad. Handles both
+	 * captured events (raw fingers, so touch and swipes work) and uncaptured
+	 * cursor events (pad click only). Returns true when the event was a
+	 * gamepad touchpad event, so it never reaches the 2D UI as a click.
+	 */
+	@Synchronized
+	fun onTouchpadMotionEvent(event: MotionEvent): Boolean
+	{
+		if(!isGamepadTouchpadEvent(event))
+			return false
+		if(event.deviceId != touchpadDeviceId) {
+			resetTouchpadState()
+			touchpadDeviceId = event.deviceId
+		}
+		val state = touchpadControllerState
+		val before = state.copy(touches = state.touches.map { it.copy() }.toTypedArray())
+
+		val clicked = event.actionMasked != MotionEvent.ACTION_CANCEL &&
+			event.buttonState and MotionEvent.BUTTON_PRIMARY != 0
+		state.buttons = if(clicked) ControllerState.BUTTON_TOUCHPAD else 0U
+
+		val captured = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+		if(captured) {
+			trackTouchpadFingers(event, state)
+		} else {
+			// Capture was lost (or never granted): drop any fingers it left down.
+			for(touchId in touchpadPointerTouchIds.values)
+				state.stopTouch(touchId)
+			touchpadPointerTouchIds.clear()
+			val now = android.os.SystemClock.uptimeMillis()
+			if(now - lastTouchpadCaptureRequestMs > 1000L) {
+				lastTouchpadCaptureRequestMs = now
+				touchpadCaptureRequest?.let { request -> mainHandler.post { request() } }
+			}
+		}
+
+		if(state != before)
+			controllerStateUpdated()
+		return true
+	}
+
+	private fun trackTouchpadFingers(event: MotionEvent, state: ControllerState) {
+		val action = event.actionMasked
+		if(action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN &&
+			action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_POINTER_UP &&
+			action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL)
+			return
+
+		val rangeX = event.device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
+		val rangeY = event.device?.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
+		fun scale(value: Float, range: InputDevice.MotionRange?, fallbackMax: Float, size: UShort): UShort {
+			val min = range?.min ?: 0f
+			val span = range?.range?.takeIf { it > 0f } ?: fallbackMax
+			val unit = ((value - min) / span).coerceIn(0f, 1f)
+			return (unit * (size.toInt() - 1)).toInt().toUShort()
+		}
+
+		val active = mutableMapOf<Int, Pair<UShort, UShort>>()
+		if(action != MotionEvent.ACTION_CANCEL) {
+			for(i in 0 until event.pointerCount) {
+				val liftedHere = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) &&
+					i == event.actionIndex
+				if(liftedHere)
+					continue
+				active[event.getPointerId(i)] = Pair(
+					scale(event.getX(i), rangeX, 1919f, ControllerState.TOUCHPAD_WIDTH),
+					scale(event.getY(i), rangeY, 1079f, ControllerState.TOUCHPAD_HEIGHT))
+			}
+		}
+
+		val lifted = touchpadPointerTouchIds.keys.filter { it !in active }
+		for(pointerId in lifted)
+			touchpadPointerTouchIds.remove(pointerId)?.let(state::stopTouch)
+		for((pointerId, pos) in active) {
+			val touchId = touchpadPointerTouchIds[pointerId]
+			if(touchId != null)
+				state.setTouchPos(touchId, pos.first, pos.second)
+			else
+				state.startTouch(pos.first, pos.second)?.let { touchpadPointerTouchIds[pointerId] = it }
 		}
 	}
 

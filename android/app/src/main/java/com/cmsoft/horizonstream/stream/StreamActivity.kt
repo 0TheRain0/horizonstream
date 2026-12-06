@@ -591,6 +591,14 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 		return viewModel.input.dispatchKeyEvent(event) || super.dispatchKeyEvent(event)
 	}
 	override fun onGenericMotionEvent(event: MotionEvent) = viewModel.input.onGenericMotionEvent(event) || super.onGenericMotionEvent(event)
+
+	// A DualSense touchpad arrives as cursor input on the same device as the
+	// gamepad. Route it to the PlayStation touchpad before any view sees it,
+	// so a pad click never lands on the 2D UI under the system cursor.
+	override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+		viewModel.input.onTouchpadMotionEvent(event) || super.dispatchGenericMotionEvent(event)
+	override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+		viewModel.input.onTouchpadMotionEvent(event) || super.dispatchTouchEvent(event)
 }
 
 enum class TransformMode

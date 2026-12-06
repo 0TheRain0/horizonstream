@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.annotation.Keep
@@ -254,6 +255,12 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         if(isFinishing)
             return
         viewModel.input.controllerStateInterceptor = ::interceptImmersiveControllerInput
+        // Capture a gamepad touchpad (DualSense) so it reports raw fingers for
+        // touch and swipes instead of moving the Quest's system cursor.
+        window.decorView.setOnCapturedPointerListener { _, event ->
+            viewModel.input.onTouchpadMotionEvent(event)
+        }
+        viewModel.input.touchpadCaptureRequest = ::requestTouchpadCapture
         streamInputInstalled = true
         Log.i(TAG, "VRStreamActivity created; OpenXR will initialize after resume and before stream startup.")
     }
@@ -1473,10 +1480,36 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if(!hasFocus)
             releaseImmersiveControllerInput()
+        else
+            requestTouchpadCapture()
+    }
+
+    private fun requestTouchpadCapture() {
+        if(isFinishing || isDestroyed || !hasWindowFocus())
+            return
+        val decor = window.decorView
+        if(decor.hasPointerCapture() || !hasGamepadTouchpad())
+            return
+        Log.i(TAG, "Requesting pointer capture for the gamepad touchpad.")
+        decor.requestPointerCapture()
+    }
+
+    private fun hasGamepadTouchpad() = InputDevice.getDeviceIds().any { id ->
+        val device = InputDevice.getDevice(id) ?: return@any false
+        device.vendorId != 0x2833 &&
+            device.supportsSource(InputDevice.SOURCE_TOUCHPAD) &&
+            (device.supportsSource(InputDevice.SOURCE_GAMEPAD) ||
+                device.supportsSource(InputDevice.SOURCE_JOYSTICK))
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        Log.i(TAG, "Gamepad touchpad pointer capture: $hasCapture")
     }
 
     override fun onDestroy() {
         viewModel.input.controllerStateInterceptor = null
+        viewModel.input.touchpadCaptureRequest = null
         viewModel.input.suppressedPhysicalButtons = 0U
         DepthAnythingV2Bridge.shutdown()
         super.onDestroy()
