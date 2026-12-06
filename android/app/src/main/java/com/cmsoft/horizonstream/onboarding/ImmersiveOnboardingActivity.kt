@@ -92,6 +92,7 @@ class ImmersiveOnboardingActivity : ComponentActivity() {
                 "Menu tap  →  Options",
                 "Menu double-tap  →  PlayStation button",
                 "Menu hold  →  exit stream",
+                "Menu + left stick click  →  touchpad (Options + L3 on a DualSense)",
                 "Other controllers: pair a DualSense, DualShock 4, or Bluetooth gamepad in Quest Settings → Devices → Bluetooth.",
                 "Press any button when you’re ready to connect."
             ),

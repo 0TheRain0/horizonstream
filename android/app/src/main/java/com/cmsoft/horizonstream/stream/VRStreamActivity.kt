@@ -136,6 +136,9 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
     private var externalMenuLongPressTriggered = false
     private var externalMenuAwaitingSecondTap = false
     private var externalMenuSecondTapInProgress = false
+    // L3 that completed an Options + L3 touchpad chord stays hidden from the
+    // game until it is released, even if Options is let go first.
+    private var externalTouchpadChordL3Held = false
     private val externalMenuLongPress = Runnable {
         if(externalMenuHeld && isVRInitialized && !isFinishing && !isDestroyed) {
             externalMenuLongPressTriggered = true
@@ -367,6 +370,22 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
             externalMenuHeld = true
             externalMenuLongPressTriggered = false
             controllerHandler.postDelayed(externalMenuLongPress, 750L)
+        } else if(menuPressed && externalMenuHeld &&
+            newlyPressed and ControllerState.BUTTON_L3 != 0U) {
+            // Options + L3 sends a touchpad click, matching the Quest
+            // controller's Menu + L3, because the DualSense touchpad does not
+            // reach the app on Quest. Marking the hold as handled stops the
+            // Options release from also sending Options, PS, or the menu.
+            controllerHandler.removeCallbacks(externalMenuLongPress)
+            controllerHandler.removeCallbacks(dispatchExternalMenuSingleTap)
+            externalMenuLongPressTriggered = true
+            externalMenuAwaitingSecondTap = false
+            externalMenuSecondTapInProgress = false
+            externalTouchpadChordL3Held = true
+            viewModel.input.suppressedPhysicalButtons =
+                viewModel.input.suppressedPhysicalButtons or ControllerState.BUTTON_L3
+            viewModel.input.pulseQuestControllerButton(
+                ControllerState.BUTTON_TOUCHPAD, force = true)
         } else if(!menuPressed && externalMenuHeld) {
             consumeEvent = true
             externalMenuHeld = false
@@ -383,6 +402,12 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
                 controllerHandler.postDelayed(dispatchExternalMenuSingleTap, 350L)
             }
             externalMenuLongPressTriggered = false
+        }
+        if(externalTouchpadChordL3Held &&
+            currentButtons and ControllerState.BUTTON_L3 == 0U) {
+            externalTouchpadChordL3Held = false
+            viewModel.input.suppressedPhysicalButtons =
+                viewModel.input.suppressedPhysicalButtons and ControllerState.BUTTON_L3.inv()
         }
         return consumeEvent
     }
