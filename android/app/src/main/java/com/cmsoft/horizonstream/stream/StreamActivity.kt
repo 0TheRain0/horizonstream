@@ -143,6 +143,9 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 		{
 			val vibrator = getSystemService(VIBRATOR_SERVICE) as Vibrator
 			viewModel.session.rumbleState.observe(this, Observer {
+				// A paired DualSense gets the rumble on its own motors.
+				if(gamepadFeedback.rumble(it.left.toInt(), it.right.toInt()))
+					return@Observer
 				val amplitude = min(255, (it.left.toInt() + it.right.toInt()) / 2)
 				vibrator.cancel()
 				if(amplitude == 0)
@@ -153,7 +156,14 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 					vibrator.vibrate(1000)
 			})
 		}
+
+		viewModel.session.ledColor.observe(this, Observer {
+			if(it != null)
+				gamepadFeedback.setLedColor(it.red, it.green, it.blue)
+		})
 	}
+
+	protected val gamepadFeedback = GamepadFeedback()
 
 	private val controlsDisposable = CompositeDisposable()
 
@@ -259,6 +269,7 @@ open class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChange
 	{
 		super.onPause()
 		stopVideoWatchdog()
+		gamepadFeedback.release()
 		if(pauseStreamWhenBackgrounded)
 			viewModel.session.pause()
 	}

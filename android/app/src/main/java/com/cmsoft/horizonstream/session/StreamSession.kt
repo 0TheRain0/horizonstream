@@ -29,6 +29,8 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	val state: LiveData<StreamState> get() = _state
 	private val _rumbleState = MutableLiveData<RumbleEvent>(RumbleEvent(0U, 0U))
 	val rumbleState: LiveData<RumbleEvent> get() = _rumbleState
+	private val _ledColor = MutableLiveData<LedColorEvent?>(null)
+	val ledColor: LiveData<LedColorEvent?> get() = _ledColor
 
 	private var surfaceTexture: SurfaceTexture? = null
 	private var surface: Surface? = null
@@ -118,6 +120,7 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 				)
 			)
 			is RumbleEvent -> _rumbleState.postValue(event)
+			is LedColorEvent -> _ledColor.postValue(event)
 		}
 	}
 
