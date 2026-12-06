@@ -647,10 +647,17 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
             cancelImmersiveExitHint()
             immersiveExitHintVisible = true
 
+            // Holding a gamepad leaves the Quest tracking hands, but a gamepad
+            // player should use the Options hold, not the palm pinch.
+            val gamepad = externalGamepadConnected()
+            val handsHint = questHandsActive && !gamepad
             // The hands hint is longer, so it stays up longer by default.
-            val hideAfterMs = durationMs ?: if(questHandsActive) 6000L else 3500L
-            val message = text ?: getString(if(questHandsActive) R.string.quest_hands_menu_hint
-                else R.string.quest_menu_exit_hint)
+            val hideAfterMs = durationMs ?: if(handsHint) 6000L else 3500L
+            val message = text ?: getString(when {
+                handsHint -> R.string.quest_hands_menu_hint
+                gamepad -> R.string.quest_gamepad_menu_hint
+                else -> R.string.quest_menu_exit_hint
+            })
 
             val width = 960
             val height = 640
@@ -1200,8 +1207,15 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
         // stream controls whenever they switch to hands.
         // While connecting, the "Connecting…" status owns the toast; the hands
         // hint follows once video appears (see onStreamWaitingForVideo).
-        if(questHandsActive && isVRInitialized && !waitingForVideo)
+        if(questHandsActive && isVRInitialized && !waitingForVideo &&
+            !externalGamepadConnected())
             showImmersiveExitHint()
+    }
+
+    /** A paired Bluetooth gamepad (DualSense, DualShock 4, Xbox…), not Quest Touch. */
+    private fun externalGamepadConnected() = InputDevice.getDeviceIds().any { id ->
+        val device = InputDevice.getDevice(id) ?: return@any false
+        device.vendorId != 0x2833 && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
     }
 
     override fun onStreamWaitingForVideo(waiting: Boolean) {
@@ -1213,7 +1227,9 @@ class VRStreamActivity : StreamActivity(), SurfaceHolder.Callback {
                 connectingStatusVisible = false
                 controllerHandler.removeCallbacks(hideImmersiveExitHint)
                 hideImmersiveExitHint.run()
-                if(questHandsActive && isVRInitialized)
+                // Once video appears, tell hands and gamepad players how to
+                // reach the stream controls (the hint picks the right wording).
+                if((questHandsActive || externalGamepadConnected()) && isVRInitialized)
                     showImmersiveExitHint()
             }
         }

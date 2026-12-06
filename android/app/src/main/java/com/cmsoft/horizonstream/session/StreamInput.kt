@@ -70,6 +70,9 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			// Keep synthetic gesture buttons asserted across OpenXR frames long
 			// enough for Chiaki's input sender and the console to observe them.
 			it.buttons = it.buttons or pulsedQuestButtons
+			// A paired gamepad's own gyro (DualSense, DualShock 4) replaces
+			// headset motion, so tilting the controller tilts in-game.
+			gamepadMotion.applyTo(it)
 		}
 	}
 
@@ -93,6 +96,11 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	private val questButtonPulseHandler = Handler(Looper.getMainLooper())
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
+	private val gamepadMotion = GamepadMotion(inputManager, questButtonPulseHandler) { controllerStateUpdated() }
+	private fun refreshGamepadMotion() {
+		if(preferences.motionEnabled)
+			gamepadMotion.refresh()
+	}
 
 	@Synchronized
 	fun useOpenXrQuestInput(enabled: Boolean) {
@@ -123,21 +131,29 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		return true
 	}
 	private val inputDeviceListener = object: InputManager.InputDeviceListener {
-		override fun onInputDeviceAdded(deviceId: Int) = Unit
+		override fun onInputDeviceAdded(deviceId: Int) = refreshGamepadMotion()
 
-		override fun onInputDeviceChanged(deviceId: Int) = releaseDeviceInput(deviceId)
+		override fun onInputDeviceChanged(deviceId: Int) {
+			releaseDeviceInput(deviceId)
+			refreshGamepadMotion()
+		}
 
-		override fun onInputDeviceRemoved(deviceId: Int) = releaseDeviceInput(deviceId)
+		override fun onInputDeviceRemoved(deviceId: Int) {
+			gamepadMotion.onDeviceRemoved(deviceId)
+			releaseDeviceInput(deviceId)
+		}
 	}
 	private val inputDeviceLifecycleObserver = object: LifecycleObserver {
 		@OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
 		fun onResume() {
 			inputManager.registerInputDeviceListener(inputDeviceListener, questButtonPulseHandler)
+			refreshGamepadMotion()
 		}
 
 		@OnLifecycleEvent(Lifecycle.Event.ON_PAUSE)
 		fun onPause() {
 			inputManager.unregisterInputDeviceListener(inputDeviceListener)
+			gamepadMotion.stop()
 			releaseAllControllerInputs()
 		}
 	}

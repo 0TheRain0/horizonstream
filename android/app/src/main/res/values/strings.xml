@@ -134,6 +134,7 @@
     <string name="stream_settings_depth_method">Depth warp: %1$s</string>
     <string name="quest_menu_exit_hint">Long-press Menu / Options for immersive stream controls</string>
     <string name="quest_hands_menu_hint">Turn your left palm toward you and pinch for stream controls</string>
+    <string name="quest_gamepad_menu_hint">Hold Options on your controller for stream controls</string>
 
     <string name="alert_message_delete_registered_host">Are you sure you want to delete the registered console %s with ID %s?</string>
     <string name="alert_message_delete_manual_host">Are you sure you want to delete the console entry for %s?</string>
